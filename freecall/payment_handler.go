@@ -1,6 +1,8 @@
 package freecall
 
 import (
+	"time"
+
 	"github.com/singnet/snet-daemon/v6/blockchain"
 	"github.com/singnet/snet-daemon/v6/config"
 	"github.com/singnet/snet-daemon/v6/handler"
@@ -16,6 +18,8 @@ type paymentHandler struct {
 	freeCallPaymentValidator *PaymentValidator
 	orgMetadata              *blockchain.OrganizationMetaData
 	serviceMetadata          *blockchain.ServiceMetadata
+	// serviceTimeout is the limit that the proxy uses for callers without a deadline.
+	serviceTimeout time.Duration
 }
 
 // NewPaymentHandler verifies the caller request and token against the free-call
@@ -30,6 +34,7 @@ func NewPaymentHandler(
 		service:         freeCallService,
 		orgMetadata:     metadata,
 		serviceMetadata: pServiceMetaData,
+		serviceTimeout:  config.GetDuration(config.ServiceTimeout),
 		freeCallPaymentValidator: NewPaymentValidator(processor.CurrentBlock,
 			pServiceMetaData.FreeCallSignerAddress(), nil, config.GetTrustedFreeCallSignersAddresses()),
 	}
@@ -50,6 +55,7 @@ func (h *paymentHandler) Payment(context *handler.GrpcStreamContext) (payment ha
 		return nil, handler.PaymentErrorToGRPCError(e)
 	}
 
+	internalPayment.Deadline = handler.CallDeadline(context.InStream.Context(), h.serviceTimeout)
 	transaction, e := h.service.StartTransaction(internalPayment)
 	if e != nil {
 		return nil, handler.PaymentErrorToGRPCError(e)

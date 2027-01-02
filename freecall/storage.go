@@ -1,11 +1,14 @@
 package freecall
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/singnet/snet-daemon/v6/storage"
 )
@@ -26,6 +29,16 @@ const (
 	commonPrefix      = "/free-call-user"
 	usagePrefix       = "storage"
 	reservationPrefix = "reservations"
+)
+
+const (
+	// reservationGrace is how long a reservation stays valid after the deadline of its
+	// call. It covers storing the result and differences between the daemons' clocks.
+	reservationGrace = 5 * time.Minute
+	// abandonedRetention is how long an expired reservation is kept. It doesn't use up
+	// the allowance, but lets a daemon that has lost the storage count its finished call
+	// exactly once when the storage is back.
+	abandonedRetention = 24 * time.Hour
 )
 
 var (
@@ -78,15 +91,56 @@ func (users *UserStorage) Put(key *UserKey, state *UserData) (err error) {
 // usage is the state that decides whether a user can make another free call.
 type usage struct {
 	user *UserData // nil if the user has no record yet
-	// reservations has a token for every admitted call whose result isn't stored.
+	// reservations has a token for every admitted call whose result isn't stored,
+	// including expired ones.
 	reservations []string
 	// fence makes the transaction write the reservations even if they are unchanged.
 	// Writes that were sent before it and arrive later are then rejected.
 	fence bool
 }
 
+// newReservation returns a unique token for a call with the given deadline. A token
+// with a deadline ends with the time when it expires, in Unix seconds. The call can't
+// be running after that, so its daemon has crashed or can't reach the storage. A token
+// for a call without a deadline doesn't expire.
+func newReservation(deadline time.Time) string {
+	token := rand.Text()
+	if deadline.IsZero() {
+		return token
+	}
+	return token + ":" + strconv.FormatInt(deadline.Add(reservationGrace).Unix(), 10)
+}
+
+func reservationExpired(token string, now time.Time) bool {
+	_, value, _ := strings.Cut(token, ":")
+	expiry, err := strconv.ParseInt(value, 10, 64)
+	return err == nil && now.Unix() > expiry
+}
+
+// inProgress returns how many reservations use up the allowance.
+func (current *usage) inProgress() (count int) {
+	now := time.Now()
+	for _, token := range current.reservations {
+		if !reservationExpired(token, now) {
+			count++
+		}
+	}
+	return count
+}
+
+// Usage returns the finished calls and the number of calls in progress. Both are read
+// in one transaction, so a call that finishes meanwhile is neither missed nor counted
+// twice. The user is nil if there is no record yet.
+func (users *UserStorage) Usage(key *UserKey) (user *UserData, reserved int, err error) {
+	err = users.updateUsage(key, func(current *usage) (bool, error) {
+		user, reserved = current.user, current.inProgress()
+		return false, nil
+	})
+	return user, reserved, err
+}
+
 // Reserve admits a call: it adds a reservation if the finished calls and the
-// reserved ones are below allowed. The check and the reservation are one
+// calls in progress are below allowed. The check and the reservation are one
 // transaction, so no other request or daemon can use the same call. If sent is
 // true, the reservation may be stored even if err isn't nil.
 func (users *UserStorage) Reserve(key *UserKey, token string, allowed int) (user *UserData, sent bool, err error) {
@@ -95,11 +149,15 @@ func (users *UserStorage) Reserve(key *UserKey, token string, allowed int) (user
 		if user = current.user; user != nil {
 			made = user.FreeCallsMade
 		}
-		if made+len(current.reservations) >= allowed {
+		if reserved := current.inProgress(); made+reserved >= allowed {
 			sent = false
-			return false, quotaError(made, len(current.reservations), allowed)
+			return false, quotaError(made, reserved, allowed)
 		}
 		sent = true
+		oldest := time.Now().Add(-abandonedRetention)
+		current.reservations = slices.DeleteFunc(current.reservations, func(token string) bool {
+			return reservationExpired(token, oldest)
+		})
 		current.reservations = append(current.reservations, token)
 		return true, nil
 	})
@@ -153,12 +211,6 @@ func (users *UserStorage) Reset(key *UserKey, user *UserData) error {
 		current.user, current.reservations = user, nil
 		return true, nil
 	})
-}
-
-// Reserved returns how many calls have a reservation.
-func (users *UserStorage) Reserved(key *UserKey) (int, error) {
-	value, _, err := users.common.Get(reservationPrefix + "/" + key.String())
-	return len(strings.Fields(value)), err
 }
 
 func (current *usage) release(token string) (ok bool) {

@@ -1,12 +1,14 @@
 package freecall
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"fmt"
 	"math/big"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -17,6 +19,7 @@ import (
 	"github.com/singnet/snet-daemon/v6/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -106,7 +109,47 @@ func (suite *FreeCallPaymentHandlerTestSuite) grpcMetadataForFreeCall(user *ecds
 func (suite *FreeCallPaymentHandlerTestSuite) grpcContextForFreeCall(userPrivateKey *ecdsa.PrivateKey) *handler.GrpcStreamContext {
 	md := suite.grpcMetadataForFreeCall(userPrivateKey)
 	return &handler.GrpcStreamContext{
-		MD: md,
+		MD:       md,
+		InStream: callStream{ctx: context.Background()},
+	}
+}
+
+// callStream is the stream of a call with the given context.
+type callStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s callStream) Context() context.Context { return s.ctx }
+
+// The reservation has to last as long as the proxy lets the call run.
+func (suite *FreeCallPaymentHandlerTestSuite) TestDeadlineOfFreeCall() {
+	withDeadline, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	for _, test := range []struct {
+		ctx            context.Context
+		serviceTimeout time.Duration
+		want           time.Duration
+	}{
+		{context.Background(), time.Minute, time.Minute},
+		{withDeadline, time.Minute, time.Hour},
+		{withDeadline, 0, time.Hour},
+		{context.Background(), 0, 0},
+	} {
+		suite.paymentHandler.serviceTimeout = test.serviceTimeout
+		call := suite.grpcContextForFreeCall(suite.ownerPrivateKey)
+		call.InStream = callStream{ctx: test.ctx}
+		payment, err := suite.paymentHandler.Payment(call)
+		suite.Require().Nil(err)
+		transaction := payment.(*userTransaction)
+		_, expiry, ok := strings.Cut(transaction.reservation, ":")
+		suite.Require().Equal(test.want > 0, ok)
+		if ok {
+			seconds, err := strconv.ParseInt(expiry, 10, 64)
+			suite.Require().NoError(err)
+			suite.Require().WithinDuration(time.Now().Add(test.want+reservationGrace), time.Unix(seconds, 0), 5*time.Second)
+		}
+		suite.Require().NoError(transaction.Rollback())
 	}
 }
 

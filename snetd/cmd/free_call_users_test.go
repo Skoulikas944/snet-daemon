@@ -275,7 +275,7 @@ func TestResetUserForFreeCalls(t *testing.T) {
 		require.NoError(t, err)
 
 		require.NoError(t, command.Run())
-		reserved, err := users.Reserved(key)
+		_, reserved, err := users.Usage(key)
 		require.NoError(t, err)
 		assert.Zero(t, reserved)
 	})

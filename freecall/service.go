@@ -1,9 +1,9 @@
 package freecall
 
 import (
-	"crypto/rand"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/singnet/snet-daemon/v6/blockchain"
@@ -43,17 +43,11 @@ func NewUserServiceWithRecovery(userStorage *UserStorage, locker storage.Locker,
 }
 
 func (h *lockingUserService) User(key *UserKey) (freeCallUser *UserData, ok bool, err error) {
-	// Read the reservations first: a call that finishes in between is then counted
-	// twice rather than missed.
-	reserved, err := h.storage.Reserved(key)
+	freeCallUser, reserved, err := h.storage.Usage(key)
 	if err != nil {
 		return nil, false, err
 	}
-	freeCallUser, ok, err = h.storage.Get(key)
-	if err != nil {
-		return
-	}
-	if !ok {
+	if freeCallUser == nil {
 		freeCallUser = newUserData(key)
 	}
 	freeCallUser.reserved = reserved
@@ -149,7 +143,7 @@ func (h *lockingUserService) StartTransaction(payment *Payment) (transaction Tra
 		allowed = h.serviceMetadata.GetFreeCallsAllowed()
 	}
 
-	freeCallUserData, reservation, err := h.admit(userKey, allowed)
+	freeCallUserData, reservation, err := h.admit(userKey, allowed, payment.Deadline)
 	if err != nil {
 		if errors.Is(err, errQuotaExceeded) {
 			return nil, err
@@ -174,7 +168,7 @@ func (h *lockingUserService) StartTransaction(payment *Payment) (transaction Tra
 
 // admit returns the usage of a user who may make another call, and the token of the
 // reservation for it.
-func (h *lockingUserService) admit(key *UserKey, allowed int) (user *UserData, reservation string, err error) {
+func (h *lockingUserService) admit(key *UserKey, allowed int, deadline time.Time) (user *UserData, reservation string, err error) {
 	if allowed == -1 {
 		user, _, err = h.User(key)
 		return user, "", err
@@ -184,7 +178,7 @@ func (h *lockingUserService) admit(key *UserKey, allowed int) (user *UserData, r
 		return nil, "", err
 	}
 	defer done()
-	reservation = rand.Text()
+	reservation = newReservation(deadline)
 	user, sent, err := h.storage.Reserve(key, reservation, allowed)
 	if err != nil {
 		if sent {

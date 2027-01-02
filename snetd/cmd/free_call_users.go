@@ -144,14 +144,9 @@ func (command *freeCallUserResetCountCommand) resetUserForFreeCalls() (err error
 	key.ServiceId = config.GetString(config.ServiceId)
 	key.GroupID = command.orgMetadata.GetGroupIdString()
 	// check whether the key exists or not
-	_, ok, err := command.userStorage.Get(key)
-	if err == nil && !ok {
-		// The first call of a user may have been interrupted by a crash.
-		var reserved int
-		reserved, err = command.userStorage.Reserved(key)
-		ok = reserved > 0
-	}
-	if !ok {
+	// A user whose first call was interrupted by a crash has only a reservation.
+	user, reserved, err := command.userStorage.Usage(key)
+	if user == nil && reserved == 0 {
 		fmt.Printf("Error: Free Call user %s is not found\n", key.String())
 		return
 	}

@@ -3,6 +3,8 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +53,14 @@ func TestFreeCallQuotaIsSharedByDaemons(t *testing.T) {
 		OrganizationId: config.GetString(config.OrganizationId), ServiceId: config.GetString(config.ServiceId),
 	})
 	require.NoError(t, err)
+	// The reservation expires 5 minutes after the deadline of the caller.
+	reservation, _, err := components.AtomicStorage().Get("/free-call-user/reservations/" + key.String())
+	require.NoError(t, err)
+	_, value, _ := strings.Cut(reservation, ":")
+	expiry, err := strconv.ParseInt(value, 10, 64)
+	require.NoError(t, err)
+	deadline, _ := ctx.Deadline()
+	require.WithinDuration(t, deadline.Add(5*time.Minute), time.Unix(expiry, 0), 3*time.Second)
 	require.True(t, holdsPaymentLock(t, components))
 	require.NoError(t, components.FreeCallLockerStorage().Delete(key.String()))
 	require.False(t, holdsPaymentLock(t, components))
@@ -61,6 +71,48 @@ func TestFreeCallQuotaIsSharedByDaemons(t *testing.T) {
 	require.NoError(t, <-first)
 	require.ErrorContains(t, shutdownCall(call, second), "free call limit has been exceeded")
 	require.Equal(t, 1, freeCallsMade(t, components))
+}
+
+// A call that finishes moves from the reservations to the usage in etcd. Whoever reads
+// both at that moment must find it exactly once.
+func TestFreeCallUsageIsReadConsistentlyFromEtcd(t *testing.T) {
+	components := shutdownEtcdComponents(t, "127.0.0.1:1", shutdownEtcd(t), t.Name())
+	t.Cleanup(components.Close)
+	users, key := components.FreeCallUserStorage(), &freecall.UserKey{Address: "0x1234"}
+	const calls = 200
+	for i := range calls {
+		_, _, err := users.Reserve(key, fmt.Sprint(i), calls)
+		require.NoError(t, err)
+	}
+	finished := make(chan error, 1)
+	go func() {
+		for i := range calls {
+			if _, err := users.CompleteCall(key, fmt.Sprint(i), &freecall.UserData{}, false); err != nil {
+				finished <- err
+				return
+			}
+		}
+		finished <- nil
+	}()
+	for {
+		user, reserved, err := users.Usage(key)
+		require.NoError(t, err)
+		made := 0
+		if user != nil {
+			made = user.FreeCallsMade
+		}
+		require.Equal(t, calls, made+reserved)
+		if made == calls {
+			require.NoError(t, <-finished)
+			return
+		}
+		select {
+		case err := <-finished:
+			require.NoError(t, err)
+			finished <- nil
+		default:
+		}
+	}
 }
 
 type testRecoverySubject int

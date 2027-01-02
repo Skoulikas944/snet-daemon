@@ -3,6 +3,7 @@ package freecall
 import (
 	"fmt"
 	"math/big"
+	"time"
 )
 
 // Payment contains caller-signed credentials and a provider-issued free-call token.
@@ -40,6 +41,10 @@ type Payment struct {
 
 	// AuthTokenExpiryBlockNumber is the inclusive expiration block from AuthToken.
 	AuthTokenExpiryBlockNumber *big.Int
+
+	// Deadline is when the proxy cancels the service call. It limits how long the call
+	// stays reserved if the daemon crashes. Zero means that the call has no time limit.
+	Deadline time.Time
 }
 
 func (key *Payment) String() string {
@@ -94,7 +99,8 @@ type UserService interface {
 	UserKey(payment *Payment) (userKey *UserKey, err error)
 
 	// User returns stored usage or an unpersisted zero-count entry with ok true
-	// when the key is absent. Reading a new user does not consume an allowance.
+	// when the key is absent. The finished calls and the calls in progress are read
+	// together. Reading a new user does not consume an allowance.
 	User(key *UserKey) (freeCallUser *UserData, ok bool, err error)
 
 	// ListUsers returns persisted usage records under the configured storage scope.
@@ -102,7 +108,9 @@ type UserService interface {
 
 	// StartTransaction reserves one call of the configured quota and returns a
 	// handle holding the user lock and the reservation until Commit or Rollback.
-	// Payment authentication is the caller's responsibility.
+	// Payment authentication is the caller's responsibility. If the payment has no
+	// Deadline and the daemon crashes, the call stays reserved until an operator resets
+	// the user.
 	StartTransaction(payment *Payment) (transaction Transaction, err error)
 }
 

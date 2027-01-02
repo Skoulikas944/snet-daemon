@@ -534,10 +534,24 @@ func grpcLoopback(srv any, inStream grpc.ServerStream) error {
 // withDefaultTimeout adds a deadline only when the caller has none and d is positive.
 // It preserves an existing deadline, even if it exceeds the configured default.
 func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	if _, ok := ctx.Deadline(); ok || d <= 0 {
+	deadline := CallDeadline(ctx, d)
+	if deadline.IsZero() {
 		return context.WithCancel(ctx)
 	}
-	return context.WithTimeout(ctx, d)
+	return context.WithDeadline(ctx, deadline)
+}
+
+// CallDeadline returns when the proxy cancels a service call that starts now: at the
+// caller's deadline, or else after the given service_timeout. It returns the zero time
+// if the call has no time limit.
+func CallDeadline(ctx context.Context, timeout time.Duration) time.Time {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline
+	}
+	if timeout <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(timeout)
 }
 
 func (srvCreds serviceCredentials) validate() error {

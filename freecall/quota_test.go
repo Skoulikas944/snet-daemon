@@ -234,26 +234,176 @@ func TestLateReservationIsRejected(t *testing.T) {
 	})
 }
 
-// Nobody can tell whether the call of a crashed daemon was processed, so the call stays
-// reserved. An operator can reset the user.
-func TestCallOfCrashedDaemonStaysReserved(t *testing.T) {
-	store := storage.NewMemStorage()
-	service, key := quotaService(t, store)
-	require.NoError(t, service.storage.Put(key, coverageUserData(defaultCoverageFails-1)))
-	_, err := service.StartTransaction(coveragePayment())
-	require.NoError(t, err)
-	require.NoError(t, store.Delete(testLockPrefix+"/"+key.String()))
-	_, err = service.StartTransaction(coveragePayment())
-	require.ErrorIs(t, err, errQuotaExceeded)
-	requireUsage(t, service, key, 9, 1)
-
+// requireAvailable checks the allowance that GetFreeCallsAvailable reports.
+func requireAvailable(t *testing.T, service *lockingUserService, want uint64) {
+	t.Helper()
 	available, err := (&StateService{freeCallService: service, serviceMetadata: service.serviceMetadata}).
 		checkForFreeCalls(coveragePayment())
 	require.NoError(t, err)
-	require.Zero(t, available, "the reported allowance must match the admission")
+	require.Equal(t, want, available)
+}
 
-	require.NoError(t, service.storage.Reset(key, coverageUserData(0)))
-	requireUsage(t, service, key, 0, 0)
+// storageWithReadHook runs a function once after every kind of read.
+type storageWithReadHook struct {
+	*storage.MemoryStorage
+	hook func()
+}
+
+func (s *storageWithReadHook) afterRead() {
+	if hook := s.hook; hook != nil {
+		s.hook = nil
+		hook()
+	}
+}
+
+func (s *storageWithReadHook) Get(key string) (string, bool, error) {
+	defer s.afterRead()
+	return s.MemoryStorage.Get(key)
+}
+
+func (s *storageWithReadHook) StartTransaction(keys []string) (storage.Transaction, error) {
+	defer s.afterRead()
+	return s.MemoryStorage.StartTransaction(keys)
+}
+
+func (s *storageWithReadHook) ExecuteTransaction(request storage.CASRequest) (bool, error) {
+	return storage.ExecuteTransaction(s, request, storage.TransactionPolicy{MaxAttempts: 100, RestartTransactionOnRetry: true})
+}
+
+// A call that finishes while the allowance is read must be counted once.
+func TestReportedAllowanceIsConsistent(t *testing.T) {
+	store := &storageWithReadHook{MemoryStorage: storage.NewMemStorage()}
+	service, key := quotaService(t, store)
+	require.NoError(t, service.storage.Put(key, coverageUserData(3)))
+	transaction, err := service.StartTransaction(coveragePayment())
+	require.NoError(t, err)
+	requireAvailable(t, service, 6)
+
+	store.hook = func() { require.NoError(t, transaction.Commit()) }
+	requireAvailable(t, service, 6)
+	require.Nil(t, store.hook, "the call must finish during the read")
+	requireUsage(t, service, key, 4, 0)
+	requireAvailable(t, service, 6)
+}
+
+func paymentWithDeadline(timeout time.Duration) *Payment {
+	payment := coveragePayment()
+	payment.Deadline = time.Now().Add(timeout)
+	return payment
+}
+
+// startAbandonedCall uses the last free call and loses the lock, like a daemon that
+// has crashed or can't reach the storage.
+func startAbandonedCall(t *testing.T, store *storage.MemoryStorage, payment *Payment) (*lockingUserService, *UserKey, *userTransaction) {
+	t.Helper()
+	service, key := quotaService(t, store)
+	require.NoError(t, service.storage.Put(key, coverageUserData(defaultCoverageFails-1)))
+	transaction, err := service.StartTransaction(payment)
+	require.NoError(t, err)
+	require.NoError(t, store.Delete(testLockPrefix+"/"+key.String()))
+	return service, key, transaction.(*userTransaction)
+}
+
+// The call can be running until its deadline, and its result may still be on the way
+// during the grace period. After that the user gets the call back.
+func TestReservationOfCrashedDaemonExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := storage.NewMemStorage()
+		service, key, _ := startAbandonedCall(t, store, paymentWithDeadline(time.Minute))
+
+		time.Sleep(time.Minute + reservationGrace)
+		_, err := service.StartTransaction(coveragePayment())
+		require.ErrorIs(t, err, errQuotaExceeded)
+		requireUsage(t, service, key, 9, 1)
+		requireAvailable(t, service, 0)
+
+		time.Sleep(time.Second)
+		requireUsage(t, service, key, 9, 0)
+		requireAvailable(t, service, 1)
+		next, err := service.StartTransaction(paymentWithDeadline(time.Minute))
+		require.NoError(t, err)
+		requireAvailable(t, service, 0)
+		require.NoError(t, next.Commit())
+		requireUsage(t, service, key, 10, 0)
+		_, err = service.StartTransaction(coveragePayment())
+		require.ErrorIs(t, err, errQuotaExceeded)
+	})
+}
+
+func TestReservationWithoutDeadlineIsKeptUntilReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, key, _ := startAbandonedCall(t, storage.NewMemStorage(), coveragePayment())
+		time.Sleep(10 * abandonedRetention)
+		_, err := service.StartTransaction(coveragePayment())
+		require.ErrorIs(t, err, errQuotaExceeded)
+		requireUsage(t, service, key, 9, 1)
+		requireAvailable(t, service, 0)
+
+		require.NoError(t, service.storage.Reset(key, coverageUserData(0)))
+		requireUsage(t, service, key, 0, 0)
+	})
+}
+
+// A daemon loses the storage before it can store a finished call, and the reservation
+// expires. The call must be counted once, however often the write is repeated.
+func TestFinishedCallIsCountedAfterItsReservationExpired(t *testing.T) {
+	for _, repeated := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			service, key, lost := startAbandonedCall(t, storage.NewMemStorage(), paymentWithDeadline(time.Minute))
+			time.Sleep(time.Hour)
+			next, err := service.StartTransaction(paymentWithDeadline(time.Minute))
+			require.NoError(t, err)
+			requireUsage(t, service, key, 9, 1)
+
+			for _, again := range []bool{repeated, true, true} {
+				_, err = service.storage.CompleteCall(key, lost.reservation, lost.User(), again)
+				require.NoError(t, err)
+				requireUsage(t, service, key, 10, 1)
+			}
+			require.NoError(t, next.Commit())
+			requireUsage(t, service, key, 11, 0)
+			requireAvailable(t, service, 0)
+		})
+	}
+}
+
+func TestFailedCallIsNotCountedAfterItsReservationExpired(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, key, lost := startAbandonedCall(t, storage.NewMemStorage(), paymentWithDeadline(time.Minute))
+		time.Sleep(time.Hour)
+		require.NoError(t, lost.Rollback())
+		requireUsage(t, service, key, 9, 0)
+		value, _, err := service.storage.common.Get(reservationPrefix + "/" + key.String())
+		require.NoError(t, err)
+		require.Empty(t, value)
+	})
+}
+
+func TestAbandonedReservationsAreRemoved(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, key := quotaService(t, storage.NewMemStorage())
+		tokens := func() []string {
+			value, _, err := service.storage.common.Get(reservationPrefix + "/" + key.String())
+			require.NoError(t, err)
+			return strings.Fields(value)
+		}
+		for _, token := range []string{newReservation(time.Now()), newReservation(time.Time{}), newReservation(time.Now().Add(time.Hour))} {
+			_, _, err := service.storage.Reserve(key, token, 10)
+			require.NoError(t, err)
+		}
+		stored := tokens()
+		require.Len(t, stored, 3)
+
+		time.Sleep(abandonedRetention + reservationGrace)
+		_, _, err := service.storage.Reserve(key, "next", 10)
+		require.NoError(t, err)
+		require.Equal(t, append(stored, "next"), tokens())
+
+		time.Sleep(time.Minute)
+		_, _, err = service.storage.Reserve(key, "last", 10)
+		require.NoError(t, err)
+		require.Equal(t, []string{stored[1], stored[2], "next", "last"}, tokens())
+	})
 }
 
 func TestResetKeepsCountingCallsInProgress(t *testing.T) {

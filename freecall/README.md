@@ -49,15 +49,28 @@ in one storage transaction. Finished and reserved calls together can't exceed th
 quota, even if calls overlap because a user lock was lost. A successful call
 replaces its reservation with a counted one, and a failed call returns it. If the
 storage is unavailable at that moment, the daemon retries in the background.
-`GetFreeCallsAvailable` subtracts reserved calls too.
+`GetFreeCallsAvailable` subtracts reserved calls too. It reads finished and reserved
+calls in one transaction.
 
-A reservation has no expiry, because an expired one would allow the quota to be
-exceeded while its call is still running. It therefore stays behind if a daemon
-crashes during a call, or if a daemon is stopped while it can't reach the storage,
-even if the call has failed. The user then has one free call less, until
-`snetd freecall reset` resets the usage and the reservations. Reservations are stored
-under `/free-call-user/reservations`. Earlier daemons ignore them, so the quota is
-strict only when all daemons of the group have been updated.
+A reservation stays behind if a daemon crashes during a call, or if it is stopped
+while it can't reach the storage. It expires 5 minutes after the time at which the
+proxy cancels the call: the deadline of the caller, or `service_timeout` if the caller
+has none. The user can then make the call again. The clocks of the daemons must not
+differ by more than a few minutes. If neither time limit exists, because
+`service_timeout` isn't positive, the reservation doesn't expire, and
+`snetd freecall reset` removes it together with the usage.
+
+If a daemon stops or crashes before it stores a finished call, that call isn't
+counted, and the user can make one more. A daemon that only lost the connection to
+the storage still counts its finished calls when the storage is back, even if their
+reservations have expired. For this purpose an expired reservation is kept for at
+least a day. In this case, or if a caller that has
+set no deadline delays the end of a call by not reading the response, a user whose
+lock was lost can exceed the quota by the calls whose reservations had expired. These
+calls are counted too.
+
+Reservations are stored under `/free-call-user/reservations`. Earlier daemons ignore
+them, so the quota is strict only when all daemons of the group have been updated.
 
 ## Tokens and requests
 
